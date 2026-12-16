@@ -2,22 +2,47 @@
 // the orders it returns; tools/backtest.ts drives the very same object on shifted, mirrored and
 // resampled windows. Everything here is deterministic: no clock, no environment, no randomness.
 //
-// Idea: hold the buy-and-hold portfolio, but step aside while the basket is falling.
+// Idea: the buy-and-hold portfolio, bought in two steps instead of one.
+//
+// A first version held the whole portfolio and sold it on a trailing stop. On shifted, mirrored and
+// resampled windows of the dev bars it beat buy-and-hold in under a third of the windows that were not
+// outright downtrends: hourly bars of these pools bounce after a sell-off more often than they follow
+// through, and every exit and re-entry pays fee, slippage and pool impact twice. So this version does
+// not trade in and out. It only chooses when to finish buying:
 //
 //   1. Entry. On the first batch that prices the universe, buy an equal slice of every symbol, as the
-//      house buy-and-hold does, so a market that only rallies is tracked from the first open. Each
-//      slice goes out as two orders at the same open: orders of one symbol at one open pay what their
-//      sum would, so it costs the same and the bot has its trades whatever the market does next.
-//   2. Regime, read from an equal-weight basket index (each symbol's close over its first close):
-//        risk-on  -> risk-off when the basket closes a stop distance under its peak since (re)entry;
-//                    every position is sold at the next open.
-//        risk-off -> risk-on  when the basket closes a rebound distance over its trough since the
-//                    exit; the portfolio is bought back at the next open.
-//      The stop distance scales with the basket's own realised volatility, inside fixed bounds, so a
-//      quiet tape is not stopped by noise and a wild one is not held too long.
-//   3. Cost control. A round trip costs about 0.4% of what it moves (fee, slippage, pool impact), so
-//      the number of exits is capped, and no re-entry is made in the last hours of the 72-bar window
-//      (the replay flattens everything at the end, so a late re-entry only pays costs).
+//      house buy-and-hold does, but with only part of the cash; the rest is the reserve. Each slice
+//      goes out as two orders at the same open: orders of one symbol at one open pay what their sum
+//      would, so it costs the same and the bot has its trades whatever the market does next.
+//   2. The reserve, read against an equal-weight basket index (each symbol's close over its first
+//      close; the level at the entry is the reference):
+//        - a dip: the basket closes a distance under the reference -> buy the first tranche of the
+//          reserve, equal slices again. Buy-and-hold paid the reference for the same units, and the
+//          costs are the same costs paid later, so the tranche is ahead by the dip from then on.
+//        - the rest of the reserve, when the first tranche is not all of it, trails the decline: it
+//          is bought once the basket closes a rebound distance over its trough since the dip, so a
+//          sell-off that keeps going is bought lower still.
+//        - a rally that never dips: the basket closes a chase distance over the reference -> buy the
+//          whole reserve anyway. That caps what holding cash can cost against a market that only
+//          goes up.
+//      The dip distance can scale with the basket's own realised volatility (dipK), inside fixed
+//      bounds. The backtests chose a small fixed one: the shallower the dip that calls the reserve,
+//      the more windows it is called in before a rally leaves, in every kind of market tried (a 0.1%
+//      dip beat buy-and-hold in about 9 of 10 driftless windows and 7 of 10 strongly rising ones; a
+//      0.9% dip in 8 and 4), and the margin a deeper dip adds is small next to that.
+//   3. The end. In the last hours of the 72-bar window nothing is bought: the replay flattens every
+//      position at the end, so cash still held then has saved a buy and a sell.
+//   4. The drawdown stop. If equity falls a set share under its peak, everything is sold and the bot
+//      stays in cash to the end. It is the one sell the bot makes, it pays only what the flatten
+//      would have paid, and it keeps a crash inside the competition's drawdown guardrail.
+//
+// A reserve that is never called (the basket drifts between the two levels) simply stays cash: it is
+// ahead of buy-and-hold whenever the basket ends under its reference plus the costs it did not pay.
+//
+// What this is and is not: with no edge in predicting the next hours, no long-only rule has a better
+// expected result than buy-and-hold. The reserve shapes the odds instead: a small win in most windows
+// (the dip came), against a bounded loss in the windows that rally from the first bar and never look
+// back (the chase).
 //
 // Orders are sized in exact integers (bigint) from the account the batch carries; the indicators run
 // in float64 on + - * / and Math.sqrt alone, which are correctly rounded, so two runs on the same bars
@@ -46,19 +71,21 @@ export type Order =
 export interface Params {
   /** Orders each entry slice is cut into at the first open (same cost, more trades). */
   splitEntry: number;
-  /** Stop distance under the basket's peak = clamp(volK x sigma x sqrt(24), stopMin, stopMax). */
-  volK: number;
-  stopMin: number;
-  stopMax: number;
-  /** Rebound over the trough that turns risk back on. */
-  reentry: number;
-  /** Full exits allowed in a run; after the last one the bot stays in cash. */
-  maxExits: number;
-  /** Names bought on a re-entry: the strongest topK by trailing return (0 = the whole universe). */
-  topK: number;
-  /** Bars the trailing return is measured over. */
-  rsLookback: number;
-  /** The scored window's assumed length in bars and the tail in which no re-entry is made. */
+  /** Share of the starting cash held back at the entry, in bps (0 = plain buy-and-hold). */
+  reserveBps: number;
+  /** Dip under the reference that calls the first tranche = clamp(dipK x sigma, dipMin, dipMax), sigma the basket's hourly volatility. */
+  dipK: number;
+  dipMin: number;
+  dipMax: number;
+  /** Share of the reserve the first tranche takes, in bps; the rest trails the decline. */
+  firstShareBps: number;
+  /** Rebound over the trough since the dip that calls the rest of the reserve. */
+  rebound: number;
+  /** Rise over the reference at which the whole reserve is bought anyway. */
+  chase: number;
+  /** Fall of equity from its peak, in bps, at which everything is sold for good (0 = never). */
+  stopLossBps: number;
+  /** The scored window's assumed length in bars and the tail in which nothing is bought. */
   horizon: number;
   lateBars: number;
   /** Hourly basket volatility assumed before any return is seen, and the EWMA's weight on a new one. */
@@ -68,13 +95,14 @@ export interface Params {
 
 export const DEFAULTS: Params = {
   splitEntry: 2,
-  volK: 1.0,
-  stopMin: 0.02,
-  stopMax: 0.04,
-  reentry: 0.015,
-  maxExits: 3,
-  topK: 0,
-  rsLookback: 24,
+  reserveBps: 2500,
+  dipK: 0,
+  dipMin: 0.001,
+  dipMax: 0.001,
+  firstShareBps: 10_000,
+  rebound: 0.015,
+  chase: 0.05,
+  stopLossBps: 1500,
   horizon: 72,
   lateBars: 6,
   sigmaPrior: 0.006,
@@ -87,7 +115,8 @@ const BUY_SLIPPAGE_BPS = 300;
 const SELL_SLIPPAGE_BPS = 1_000;
 const MAX_BUY_TRIES = 3;
 
-interface Intent { symbol: string; num: bigint; den: bigint; split: number; slippage: number; tries: number }
+/** A buy to make: a share (num / den) of the cash at hand when first sized, then that amount on a retry. */
+interface Intent { symbol: string; num: bigint; den: bigint; split: number; slippage: number; tries: number; amount: bigint | null }
 
 export interface Strategy {
   onHello(hello: Hello): void;
@@ -104,40 +133,27 @@ export function createStrategy(overrides: Partial<Params> = {}): Strategy {
   const firstClose = new Map<string, number>();
   const lastClose = new Map<string, number>();
   const lastCloseUnits = new Map<string, bigint>();
-  /** Each symbol's normalised close at every batch so far (NaN before its first bar). */
-  const history = new Map<string, number[]>();
+  /** The equal-weight basket index at every batch so far (NaN before any symbol has a bar). */
   const basket: number[] = [];
-  let regime: 'init' | 'on' | 'off' = 'init';
-  let peak = 0;
+  /** init: nothing bought yet; waiting: the reserve is whole; trailing: its first tranche is in; done: fully invested; stopped: sold out for good. */
+  let regime: 'init' | 'waiting' | 'trailing' | 'done' | 'stopped' = 'init';
+  let peakEquity = 0n;
+  let reference = 0;
+  /** True from the entry's batch until the next one, whose opens the entry fills at. */
+  let referencePending = false;
   let trough = 0;
-  let exits = 0;
   let variance = P.sigmaPrior * P.sigmaPrior;
   let buys: Intent[] = [];
-  const sells = new Set<string>();
   const sent = new Map<string, Intent>();
   let scoredBars = 0;
 
   const value = (s: HelloSymbol, qty: bigint, price: bigint, quoteScale: number): bigint =>
     (qty * price * 10n ** BigInt(quoteScale)) / 10n ** BigInt(s.qty_scale + s.price_scale);
 
-  /** The symbols to hold after a re-entry: all priced ones, or the strongest topK by trailing return. */
-  function pick(priced: string[]): string[] {
-    if (P.topK <= 0 || P.topK >= priced.length) return priced;
-    const at = basket.length - 1;
-    const from = Math.max(0, at - P.rsLookback);
-    const ranked = priced.map((symbol) => {
-      const h = history.get(symbol)!;
-      const then = h[from]!;
-      const now = h[at]!;
-      return { symbol, r: then > 0 && now > 0 ? now / then : 0 };
-    });
-    ranked.sort((a, b) => (a.r > b.r ? -1 : a.r < b.r ? 1 : a.symbol < b.symbol ? -1 : 1));
-    return ranked.slice(0, P.topK).map((x) => x.symbol).sort();
-  }
-
-  function intentsFor(symbols: string[], split: number, slippage: number): Intent[] {
-    const n = BigInt(symbols.length);
-    return symbols.map((symbol) => ({ symbol, num: 1n, den: n, split, slippage, tries: 0 }));
+  /** Equal slices of `shareBps` of the cash at hand, one per symbol. */
+  function intentsFor(symbols: string[], shareBps: number, split: number, slippage: number): Intent[] {
+    const den = BPS * BigInt(symbols.length);
+    return symbols.map((symbol) => ({ symbol, num: BigInt(shareBps), den, split, slippage, tries: 0, amount: null }));
   }
 
   return {
@@ -148,7 +164,7 @@ export function createStrategy(overrides: Partial<Params> = {}): Strategy {
       hello = h;
       universe = h.symbols;
       warmup = h.warmup_bars ?? 0;
-      for (const s of universe) history.set(s.symbol, []);
+      peakEquity = BigInt(h.capital.quote_units);
     },
     onBatch(batch: Batch): Order[] {
       if (hello === null) return [];
@@ -164,11 +180,9 @@ export function createStrategy(overrides: Partial<Params> = {}): Strategy {
       let sum = 0;
       for (const s of universe) {
         const c = lastClose.get(s.symbol);
-        const norm = c === undefined ? NaN : c / firstClose.get(s.symbol)!;
-        history.get(s.symbol)!.push(norm);
         if (c !== undefined) {
           priced.push(s.symbol);
-          sum += norm;
+          sum += c / firstClose.get(s.symbol)!;
         }
       }
       if (priced.length === 0) {
@@ -188,7 +202,7 @@ export function createStrategy(overrides: Partial<Params> = {}): Strategy {
         const intent = sent.get(f.client_id);
         if (intent === undefined) continue;
         sent.delete(f.client_id);
-        if (f.status === 'rejected' && regime === 'on' && !buys.includes(intent)) {
+        if (f.status === 'rejected' && !buys.includes(intent)) {
           intent.tries++;
           if (intent.tries < MAX_BUY_TRIES) buys.push(intent);
         }
@@ -203,46 +217,65 @@ export function createStrategy(overrides: Partial<Params> = {}): Strategy {
       const held = new Map<string, bigint>();
       for (const p of batch.account.positions) if (BigInt(p.qty) > 0n) held.set(p.symbol, BigInt(p.qty));
 
-      // The regime machine.
-      if (regime === 'init') {
-        regime = 'on';
-        peak = b;
-        buys = intentsFor(priced, P.splitEntry, ENTRY_SLIPPAGE_BPS);
-      } else if (regime === 'on') {
-        if (b > peak) peak = b;
-        const sigma = Math.sqrt(variance);
-        const stop = Math.min(P.stopMax, Math.max(P.stopMin, P.volK * sigma * Math.sqrt(24)));
-        if (exits < P.maxExits && b <= peak * (1 - stop)) {
-          regime = 'off';
-          exits++;
-          trough = b;
-          buys = [];
-          for (const symbol of held.keys()) sells.add(symbol);
+      // The entry filled at this batch's opens, and so did buy-and-hold's: that level, not the close
+      // the entry was decided on, is what a later tranche has to beat.
+      if (referencePending) {
+        referencePending = false;
+        const opens = new Map<string, number>();
+        for (const bar of batch.bars) if (Number(bar.o) > 0) opens.set(bar.symbol, Number(bar.o));
+        let level = 0;
+        for (const symbol of priced) level += (opens.get(symbol) ?? lastClose.get(symbol)!) / firstClose.get(symbol)!;
+        reference = level / priced.length;
+      }
+
+      // The drawdown stop: one way out, never back in. Selling here pays what the flatten at the end
+      // would have paid anyway, and it keeps the run inside the drawdown guardrail in a crash.
+      if (equity > peakEquity) peakEquity = equity;
+      if (regime !== 'init' && regime !== 'stopped' && P.stopLossBps > 0 && (peakEquity - equity) * BPS >= BigInt(P.stopLossBps) * peakEquity) {
+        regime = 'stopped';
+        buys = [];
+      }
+      if (regime === 'stopped') {
+        const out: Order[] = [];
+        for (const s of universe) {
+          const qty = held.get(s.symbol);
+          if (qty !== undefined && out.length < hello.caps.max_orders_per_bar) {
+            out.push({ side: 'sell', client_id: `s${batch.seq}-${out.length}`, symbol: s.symbol, qty: qty.toString(), max_slippage_bps: SELL_SLIPPAGE_BPS });
+          }
         }
-      } else {
+        return out;
+      }
+
+      // The reserve machine. Each call replaces the queue: a tranche is a share of the cash at hand.
+      const late = P.horizon > 0 && scoredBars > P.horizon - P.lateBars && scoredBars <= P.horizon;
+      if (regime === 'init') {
+        reference = b;
+        referencePending = true;
+        regime = P.reserveBps > 0 ? 'waiting' : 'done';
+        buys = intentsFor(priced, 10_000 - P.reserveBps, P.splitEntry, ENTRY_SLIPPAGE_BPS);
+      } else if (regime === 'waiting' && !late) {
+        const dip = Math.min(P.dipMax, Math.max(P.dipMin, P.dipK * Math.sqrt(variance)));
+        if (b <= reference * (1 - dip)) {
+          regime = P.firstShareBps >= 10_000 ? 'done' : 'trailing';
+          trough = b;
+          // Tried and dropped: capping this order's slippage at the dip it saw, so it could only fill
+          // under the reference. A refused fill too often never came back, and the win rate fell.
+          buys = intentsFor(priced, Math.min(10_000, P.firstShareBps), 1, BUY_SLIPPAGE_BPS);
+        } else if (b >= reference * (1 + P.chase)) {
+          regime = 'done';
+          buys = intentsFor(priced, 10_000, 1, BUY_SLIPPAGE_BPS);
+        }
+      } else if (regime === 'trailing') {
         if (b < trough) trough = b;
-        const late = P.horizon > 0 && scoredBars > P.horizon - P.lateBars && scoredBars <= P.horizon;
-        if (!late && exits < P.maxExits + 1 && b >= trough * (1 + P.reentry)) {
-          regime = 'on';
-          peak = b;
-          sells.clear();
-          buys = intentsFor(pick(priced), 1, BUY_SLIPPAGE_BPS);
+        if (!late && b >= trough * (1 + P.rebound)) {
+          regime = 'done';
+          buys = intentsFor(priced, 10_000, 1, BUY_SLIPPAGE_BPS);
         }
       }
 
       const orders: Order[] = [];
       const cap = hello.caps.max_orders_per_bar;
-      // Sells first: a sell's proceeds land at the next open and never fund a buy of the same reply.
-      for (const s of universe) {
-        if (!sells.has(s.symbol)) continue;
-        const qty = held.get(s.symbol);
-        if (qty === undefined) {
-          sells.delete(s.symbol);
-          continue;
-        }
-        if (orders.length < cap) orders.push({ side: 'sell', client_id: `s${batch.seq}-${orders.length}`, symbol: s.symbol, qty: qty.toString(), max_slippage_bps: SELL_SLIPPAGE_BPS });
-      }
-      if (orders.length > 0 || buys.length === 0) return orders;
+      if (buys.length === 0) return orders;
 
       const minNotional = BigInt(hello.fees.min_notional_quote_units);
       const weightCap = (BigInt(hello.caps.max_weight_bps) * equity) / BPS;
@@ -255,7 +288,8 @@ export function createStrategy(overrides: Partial<Params> = {}): Strategy {
         if (price === undefined) continue;
         const have = value(s, held.get(intent.symbol) ?? 0n, price, quoteScale);
         // The slice is a share of the cash at hand, as buy-and-hold's is, under the weight cap.
-        let want = (cash * intent.num) / intent.den;
+        if (intent.amount === null) intent.amount = (cash * intent.num) / intent.den;
+        let want = intent.amount;
         if (have + want > weightCap) want = weightCap - have;
         if (want > cashLeft) want = cashLeft;
         const pieces = Math.max(1, Math.min(intent.split, cap - orders.length));
