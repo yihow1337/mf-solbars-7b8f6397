@@ -7,7 +7,12 @@
 // with every log return negated (a rising market with the dev window's own texture); (c) resampled,
 // 72 bars stitched from blocks of the dev window's joint returns (all symbols together, so their
 // correlation survives), each block's sign flipped by a coin so there is no built-in drift; (d) the
-// same with a steady drift added, up or down. The fill model follows sim/bars/engine.ts: next open,
+// same with a steady drift added, up or down; (e) the same at half and at twice the volatility, and
+// with shorter and longer blocks. A fourth argument `trace` prints the mirrored slices bar by bar
+// instead. Each table row is one parameter set against buy-and-hold on the same windows: the share of
+// windows it beat it in, then the median, mean, 10th percentile, worst and best margin in USDC, the
+// median net PnL, the worst max drawdown and the fewest / mean trades.
+// The fill model follows sim/bars/engine.ts: next open,
 // fee, slippage, constant-product impact against the bar's depth, decision-time cash and weight
 // checks, a flatten at the last close. Prices are integers as in the replay; the impact factor runs in
 // float64, which is ample for comparing variants. The generator is seeded: the same paths every run.
@@ -74,8 +79,8 @@ function mulberry32(seed: number): () => number {
   };
 }
 
-/** `len` bars stitched from blocks of the source's joint returns; a block's sign flips on a coin when `flip`; `drift` is added per bar (log). */
-function resample(d: Series, len: number, block: number, rnd: () => number, flip: boolean, drift: number): Series {
+/** `len` bars stitched from blocks of the source's joint returns; a block's sign flips on a coin when `flip`; `drift` is added per bar (log); every return is multiplied by `vol`. */
+function resample(d: Series, len: number, block: number, rnd: () => number, flip: boolean, drift: number, vol = 1): Series {
   const rows = new Map<string, Row[]>();
   for (const s of d.symbols) rows.set(s.symbol, []);
   const prevClose = new Map<string, number>();
@@ -88,8 +93,8 @@ function resample(d: Series, len: number, block: number, rnd: () => number, flip
       for (const s of d.symbols) {
         const src = d.rows.get(s.symbol)!;
         const cur = src[start + j]!;
-        const gap = Math.log(cur.o / src[start + j - 1]!.c);
-        const body = Math.log(cur.c / cur.o);
+        const gap = vol * Math.log(cur.o / src[start + j - 1]!.c);
+        const body = vol * Math.log(cur.c / cur.o);
         const o = prevClose.get(s.symbol)! * Math.exp(sign * gap);
         const c = o * Math.exp(sign * body + drift);
         rows.get(s.symbol)!.push({ t: 3_600_000 * (made + 1), o: Math.round(o), c: Math.round(c), od: cur.od, cd: cur.cd });
@@ -326,3 +331,18 @@ report('mirrored 72-bar slices (rising)', real.map(mirror), VARIANTS);
 report('resampled, no drift', flat, VARIANTS);
 report('resampled, drift +0.1%/bar', up, VARIANTS);
 report('resampled, drift -0.1%/bar', down, VARIANTS);
+// The same texture at other volatilities and block lengths: the final window need not look like the dev one.
+const sets: [string, number, number, number][] = [
+  ['resampled, half the volatility', 8, 0, 0.5],
+  ['resampled, twice the volatility', 8, 0, 2],
+  ['resampled, twice the volatility, drift +0.1%/bar', 8, 0.001, 2],
+  ['resampled, twice the volatility, drift -0.1%/bar', 8, -0.001, 2],
+  ['resampled, 3-bar blocks', 3, 0, 1],
+  ['resampled, 24-bar blocks', 24, 0, 1],
+  ['resampled, 24-bar blocks, drift +0.05%/bar', 24, 0.0005, 1],
+];
+for (const [name, block, drift, vol] of sets) {
+  const windows: Series[] = [];
+  for (let i = 0; i < paths; i++) windows.push(resample(data, LEN, block, rnd, true, drift, vol));
+  report(name, windows, VARIANTS);
+}
